@@ -1335,6 +1335,16 @@ def _build_typer_app():  # type: ignore[no-untyped-def]
     def _init() -> None:
         run_onboarding(console=get_console())
 
+    @app.command("setup", help="Install frontend dependencies and build.")
+    def _setup() -> None:
+        sys.exit(main(["setup"]))
+
+    @app.command("dev", help="Start backend and frontend dev servers.")
+    def _dev(
+        port: int = typer.Option(8899, "--port", help="Backend port."),
+    ) -> None:
+        sys.exit(main(["dev", "--port", str(port)]))
+
     return app
 
 

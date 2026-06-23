@@ -18,15 +18,18 @@ import argparse
 import csv
 import json
 import os
+import platform
 import re
 import shutil
+import signal
+import subprocess
 import sys
 import threading
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import warnings
 warnings.filterwarnings("ignore", message=".*Importing verbose from langchain.*")
@@ -2742,31 +2745,6 @@ def cmd_provider_login(provider: str) -> int:
 
 _DEFAULT_LIVE_BROKER = "robinhood"
 _LIVE_AUTHORIZE_INIT_TIMEOUT_SECONDS = 300.0
-_LIVE_AUTHORIZE_TIMEOUT_ENV = "VIBE_LIVE_AUTHORIZE_TIMEOUT_SECONDS"
-
-
-def _authorize_timeout_seconds() -> float:
-    """Resolve the OAuth authorize handshake deadline in seconds.
-
-    Reads ``VIBE_LIVE_AUTHORIZE_TIMEOUT_SECONDS`` and falls back to
-    :data:`_LIVE_AUTHORIZE_INIT_TIMEOUT_SECONDS` (300 s) when it is unset,
-    empty, non-numeric, or not strictly positive. This deadline bounds the
-    interactive ``list_tools`` handshake that drives the broker OAuth flow, so
-    a multi-minute human sign-in (e.g. Robinhood's face scan) has room to
-    complete.
-
-    Returns:
-        The authorize deadline in seconds (a positive float).
-    """
-    raw = os.getenv(_LIVE_AUTHORIZE_TIMEOUT_ENV)
-    if raw:
-        try:
-            value = float(raw)
-        except ValueError:
-            return _LIVE_AUTHORIZE_INIT_TIMEOUT_SECONDS
-        if value > 0:
-            return value
-    return _LIVE_AUTHORIZE_INIT_TIMEOUT_SECONDS
 
 
 def _live_api_base() -> str:
@@ -2870,36 +2848,15 @@ def cmd_live_authorize(broker: str) -> int:
     try:
         from src.tools.mcp import build_mcp_tool_wrappers
 
-        # The OAuth flow is driven lazily by the first request to the server —
-        # the `list_tools` discovery handshake — which is bounded by the
-        # per-call `tool_timeout` (default 30 s), NOT `init_timeout`. Raise both
-        # to the authorize deadline so a multi-minute human sign-in (e.g.
-        # Robinhood's face scan) does not trip the handshake. Raise-only: never
-        # shrink an already-larger user-configured timeout.
-        authorize_timeout = _authorize_timeout_seconds()
-        if hasattr(server_config, "model_copy"):
-            updates: dict[str, float] = {}
-            configured_init_timeout = getattr(server_config, "init_timeout", None)
-            if (
-                configured_init_timeout is None
-                or float(configured_init_timeout) < authorize_timeout
-            ):
-                updates["init_timeout"] = authorize_timeout
-            configured_tool_timeout = getattr(server_config, "tool_timeout", None)
-            if (
-                configured_tool_timeout is None
-                or float(configured_tool_timeout) < authorize_timeout
-            ):
-                updates["tool_timeout"] = authorize_timeout
-            if updates:
-                server_config = server_config.model_copy(update=updates)
-
-        # Single attempt: a transient-retry would open a fresh client context
-        # that starts a SECOND OAuth callback server on a new port, orphaning
-        # the sign-in the user just completed against the first one (see #259).
-        tools = build_mcp_tool_wrappers(
-            key, server_config, max_list_tools_attempts=1
-        )
+        configured_init_timeout = getattr(server_config, "init_timeout", None)
+        if (
+            configured_init_timeout is None
+            or float(configured_init_timeout) < _LIVE_AUTHORIZE_INIT_TIMEOUT_SECONDS
+        ) and hasattr(server_config, "model_copy"):
+            server_config = server_config.model_copy(
+                update={"init_timeout": _LIVE_AUTHORIZE_INIT_TIMEOUT_SECONDS}
+            )
+        tools = build_mcp_tool_wrappers(key, server_config)
     except Exception as exc:  # noqa: BLE001 — surface any handshake failure
         console.print(f"[red]Authorization failed:[/red] {exc}")
         return EXIT_RUN_FAILED
@@ -4148,6 +4105,13 @@ def _build_parser() -> argparse.ArgumentParser:
     from src.hypotheses.cli_handlers import add_subparser as _add_hypothesis_subparser
     _add_hypothesis_subparser(subparsers)
 
+    # Frontend setup subcommand
+    subparsers.add_parser("setup", help="Install frontend dependencies and build")
+
+    # Dev mode subcommand
+    dev_parser = subparsers.add_parser("dev", help="Start backend and frontend dev servers")
+    dev_parser.add_argument("--port", type=int, default=8899, help="Backend port (default: 8899)")
+
     return parser
 
 
@@ -4601,6 +4565,200 @@ def cmd_init() -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Frontend setup
+# ---------------------------------------------------------------------------
+
+
+def _which(cmd: str) -> Optional[str]:
+    """Cross-platform ``shutil.which`` wrapper."""
+    return shutil.which(cmd)
+
+
+def _run_step(
+    description: str,
+    cmd: list[str],
+    cwd: Path,
+    *,
+    shell: bool = False,
+) -> Tuple[bool, str]:
+    """Run a subprocess step and return (ok, error_message).
+
+    Decodes subprocess output as UTF-8 with ``errors="replace"`` so that
+    non-ASCII bytes emitted by tools like Vite do not raise
+    ``UnicodeDecodeError`` on platforms whose default codec is GBK/CP936
+    (notably Windows). The captured text is only used to surface a
+    friendly error message; lossy decoding is acceptable here.
+    """
+    console.print(f"[dim]  {description} …[/dim]")
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=shell,
+            check=False,
+        )
+        if result.returncode != 0:
+            err = (result.stderr or "").strip() or "unknown error"
+            return False, err
+        return True, ""
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+
+
+def cmd_setup() -> int:
+    """One-command frontend setup (cross-platform)."""
+    frontend_dir = AGENT_DIR.parent / "frontend"
+    if not frontend_dir.is_dir():
+        console.print("[red]frontend/ directory not found.[/red]")
+        return EXIT_USAGE_ERROR
+
+    # Detect Node.js / npm
+    node_cmd = _which("node")
+    npm_cmd = _which("npm")
+    if not node_cmd or not npm_cmd:
+        console.print("[red]Node.js and npm are required but not found in PATH.[/red]")
+        console.print("[dim]Install Node.js first: https://nodejs.org/[/dim]")
+        return EXIT_USAGE_ERROR
+
+    console.print(f"[bold]Setting up frontend …[/bold]  [dim]({frontend_dir})[/dim]")
+
+    # npm install
+    ok, err = _run_step("npm install", [npm_cmd, "install"], frontend_dir)
+    if not ok:
+        console.print(f"[red]npm install failed:[/red] {err}")
+        return EXIT_RUN_FAILED
+    console.print("[green]  ✓[/green] npm install")
+
+    # Determine cross-platform build commands
+    is_windows = platform.system() == "Windows"
+    if is_windows:
+        tsc_cmd = [npm_cmd, "exec", "--package=typescript", "tsc", "-b"]
+        vite_cmd = [npm_cmd, "exec", "--package=vite", "vite", "build"]
+    else:
+        tsc_cmd = [npm_cmd, "run", "build"]
+        vite_cmd = None  # npm run build already covers tsc + vite
+
+    # TypeScript build
+    if tsc_cmd:
+        ok, err = _run_step("tsc -b", tsc_cmd, frontend_dir)
+        if not ok:
+            console.print(f"[red]TypeScript build failed:[/red] {err}")
+            return EXIT_RUN_FAILED
+        console.print("[green]  ✓[/green] tsc -b")
+
+    # Vite build (only on Windows where we split the steps)
+    if vite_cmd:
+        ok, err = _run_step("vite build", vite_cmd, frontend_dir)
+        if not ok:
+            console.print(f"[red]Vite build failed:[/red] {err}")
+            return EXIT_RUN_FAILED
+        console.print("[green]  ✓[/green] vite build")
+
+    console.print("[bold green]Frontend setup complete.[/bold green]")
+    return EXIT_SUCCESS
+
+
+# ---------------------------------------------------------------------------
+# Dev mode
+# ---------------------------------------------------------------------------
+
+
+def cmd_dev(port: int = 8899) -> int:
+    """Start backend and frontend dev servers, handle graceful shutdown."""
+    frontend_dir = AGENT_DIR.parent / "frontend"
+    if not frontend_dir.is_dir():
+        console.print("[red]frontend/ directory not found.[/red]")
+        return EXIT_USAGE_ERROR
+
+    npm_cmd = _which("npm")
+    if not npm_cmd:
+        console.print("[red]npm is required but not found in PATH.[/red]")
+        return EXIT_USAGE_ERROR
+
+    python_cmd = sys.executable
+    backend_url = f"http://127.0.0.1:{port}"
+    frontend_url = "http://localhost:5173"
+
+    console.print("[bold]Starting dev servers …[/bold]")
+
+    # Start backend
+    backend_cmd = [python_cmd, "-m", "cli._legacy", "serve", "--port", str(port)]
+    try:
+        backend_proc = subprocess.Popen(
+            backend_cmd,
+            cwd=str(AGENT_DIR.parent),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]Failed to start backend:[/red] {exc}")
+        return EXIT_RUN_FAILED
+
+    # Start frontend dev server
+    frontend_cmd = [npm_cmd, "run", "dev"]
+    try:
+        frontend_proc = subprocess.Popen(
+            frontend_cmd,
+            cwd=str(frontend_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        backend_proc.terminate()
+        backend_proc.wait(timeout=5)
+        console.print(f"[red]Failed to start frontend:[/red] {exc}")
+        return EXIT_RUN_FAILED
+
+    console.print(f"[green]  ✓[/green] Backend    → [bold]{backend_url}[/bold]")
+    console.print(f"[green]  ✓[/green] Frontend   → [bold]{frontend_url}[/bold]")
+    console.print()
+    console.print("[dim]Press Ctrl+C to stop both servers.[/dim]")
+
+    def _shutdown(*_args: Any) -> None:
+        """Gracefully terminate both child processes."""
+        console.print()
+        console.print("[dim]Shutting down …[/dim]")
+        for proc, label in ((backend_proc, "backend"), (frontend_proc, "frontend")):
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                console.print(f"[dim]  {label} stopped.[/dim]")
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, _shutdown)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _shutdown)
+
+    # Wait for either process to exit
+    try:
+        while True:
+            backend_done = backend_proc.poll() is not None
+            frontend_done = frontend_proc.poll() is not None
+            if backend_done or frontend_done:
+                break
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        _shutdown()
+
+    # If one died unexpectedly, clean up the other
+    _shutdown()
+    return EXIT_SUCCESS
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint returning a process exit code."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -4616,6 +4774,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "init":
         return cmd_init()
+    if args.command == "setup":
+        return cmd_setup()
+    if args.command == "dev":
+        return cmd_dev(port=args.port)
     if args.command == "serve":
         return serve_main(raw_argv[1:])
     if args.command == "provider":
